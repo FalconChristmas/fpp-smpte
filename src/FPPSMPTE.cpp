@@ -20,8 +20,10 @@
 
 #include "FPPSMPTE.h"
 #include "common.h"
+#include "fpphttp.h"
 #include "Plugin.h"
 #include "MultiSync.h"
+#include "Sequence.h"
 #include "playlist/Playlist.h"
 #include "channeloutput/channeloutputthread.h"
 #include "EPollManager.h"
@@ -63,6 +65,68 @@ public:
         teardown(); // no-op if shutdown() already ran
     }
 
+    void handleStatusRequest(const HttpRequestPtr &req,
+                             std::function<void(const HttpResponsePtr &)> &&callback) {
+        (void)req;
+        Json::Value status;
+        const uint64_t now = GetTimeMS();
+        const uint64_t last = lastLTCFrameAt.load();
+        const bool receiving = inputActive.load() && last != 0 && now >= last &&
+                               (now - last) < 1500;
+
+        status["inputActive"] = inputActive.load();
+        status["receiving"] = receiving;
+        status["lastFrameAgeMS"] = static_cast<Json::UInt64>(
+            last != 0 && now >= last ? now - last : 0);
+
+        Json::Value ltc;
+        ltc["hours"] = currentLtcHours.load();
+        ltc["minutes"] = currentLtcMinutes.load();
+        ltc["seconds"] = currentLtcSeconds.load();
+        ltc["frame"] = currentLtcFrame.load();
+        status["ltc"] = ltc;
+
+        Json::Value fpp;
+        if (sequence) {
+            fpp["sequence"] = sequence->GetSeqFilenameCopy();
+            fpp["sequenceRunning"] = sequence->IsSequenceRunning();
+        } else {
+            fpp["sequence"] = "";
+            fpp["sequenceRunning"] = false;
+        }
+
+        if (playlist) {
+            fpp["playlist"] = playlist->GetPlaylistName();
+            int item = -1;
+            uint64_t itemMS = 0;
+            const uint64_t playlistMS = playlist->GetCurrentPosInMS(item, itemMS, false);
+            fpp["playlistItem"] = item;
+            fpp["positionMS"] = static_cast<Json::UInt64>(itemMS);
+            fpp["playlistPositionMS"] = static_cast<Json::UInt64>(playlistMS);
+        } else {
+            fpp["playlist"] = "";
+            fpp["playlistItem"] = -1;
+            fpp["positionMS"] = static_cast<Json::UInt64>(0);
+            fpp["playlistPositionMS"] = static_cast<Json::UInt64>(0);
+        }
+        status["fpp"] = fpp;
+
+        callback(makeStringResponse(status.toStyledString(), 200));
+    }
+
+    virtual void registerApis() override {
+        FPPPlugins::registerPluginApi(
+            "/SMPTE/status",
+            [this](const HttpRequestPtr &req, HttpCallback &&callback) {
+                handleStatusRequest(req, std::move(callback));
+            },
+            {drogon::Get});
+    }
+
+    virtual void unregisterApis() override {
+        FPPPlugins::unregisterPluginApi("/SMPTE/status");
+    }
+
     // Idempotent, so shutdown() and the destructor can both call it.
     void teardown() {
         stopRunningState();
@@ -93,6 +157,10 @@ public:
         // ltcEncoder to libltc, which dereferences it immediately - fppd dies
         // mid-show because someone unticked a checkbox.
         enabled = false;
+        followLTCInPlayer = false;
+        actAsMaster = false;
+        inputActive = false;
+        lastLTCFrameAt = 0;
         MultiSync::INSTANCE.removeMultiSyncPlugin(this);
 #ifdef HAS_AUDIO_SOURCE_REGISTRY
         AudioSourceRegistry::INSTANCE.unregisterPluginSources("fpp-smpte");
@@ -113,6 +181,11 @@ public:
             ltcEncoder = nullptr;
         }
         lastFrame = 0;
+        currentRawLTCMS = 0;
+        currentLtcHours = 0;
+        currentLtcMinutes = 0;
+        currentLtcSeconds = 0;
+        currentLtcFrame = 0;
         memset(&outputTimeCode, 0, sizeof(outputTimeCode));
     }
     
@@ -253,6 +326,13 @@ public:
     }
 
     virtual void playlistCallback(const Json::Value &plj, const std::string &action, const std::string &section, int item) override {
+        // In input mode the SDL stream belongs to the LTC decoder.  Do not let
+        // a normal player stop/start callback tear it down underneath the
+        // decoder; remote mode has always been intended to keep listening
+        // while the synced playlist starts and stops.
+        if (ltcDecoder) {
+            return;
+        }
         if (action == "stop") {
             encodeTimestamp(0);
             stopAudio();
@@ -612,6 +692,9 @@ public:
         }
     }
     static void decodeInputAudio(FPPSMPTEPlugin *p, Uint8* audioData, int len) {
+        if (!p->ltcDecoder) {
+            return;
+        }
         ltc_decoder_write_u16(p->ltcDecoder, (uint16_t*)audioData, len / 2, p->decoderPos);
         p->decoderPos += len / 2; // a position in samples, not bytes
         LTCFrameExt frame;
@@ -624,6 +707,17 @@ public:
             f *= 1000;
             uint64_t oms = f;
             msTimeStamp += oms;
+            p->currentRawLTCMS = msTimeStamp;
+
+            // Keep a receive-side status independent of the playlist sync
+            // filter below.  A valid LTC frame is still useful to the UI even
+            // when it is a duplicate, a discontinuity, or arrives before the
+            // selected player sequence has started.
+            p->currentLtcHours = stime.hours;
+            p->currentLtcMinutes = stime.mins;
+            p->currentLtcSeconds = stime.secs;
+            p->currentLtcFrame = stime.frame;
+            p->lastLTCFrameAt = GetTimeMS();
 
             // lastMS is always the full timecode: the HOUR and MIN15 modes
             // below reduce msTimeStamp, and storing that made every other
@@ -675,6 +769,12 @@ public:
             return false;
         }
         ltcDecoder = ltc_decoder_create(1920, 16);
+        if (!ltcDecoder) {
+            LogWarn(VB_PLUGIN, "SMPTE - Could not create LTC decoder\n");
+            return false;
+        }
+        decoderPos = 0;
+        lastMS = 0;
 
         SDL_AudioSpec want;
         SDL_memset(&want, 0, sizeof(want));
@@ -685,15 +785,20 @@ public:
         SDL_AudioDeviceID devId = findAudioDevice(dev, true);
         if (devId == 0) {
             LogInfo(VB_PLUGIN, "SMPTE - Could not find Input Audio Device: %s\n", dev.c_str());
+            ltc_decoder_free(ltcDecoder);
+            ltcDecoder = nullptr;
             return false;
         }
         SDL_ClearError();
         audioStream = SDL_OpenAudioDeviceStream(devId, &want, InputAudioCallback, this);
         if (!audioStream) {
             LogInfo(VB_PLUGIN, "SMPTE - Could not open Input Audio Device: %s   Error: %s\n", dev.c_str(), SDL_GetError());
+            ltc_decoder_free(ltcDecoder);
+            ltcDecoder = nullptr;
             return false;
         }
         // Streams open paused; start the device feeding the stream.
+        inputActive = true;
         SDL_ResumeAudioStreamDevice(audioStream);
         return true;
     }
@@ -767,7 +872,14 @@ public:
         } else {
             timeCodePType = TimeCodeProcessingType::PLAYLIST_POS;
         }
-        if (getFPPmode() == REMOTE_MODE) {
+        followLTCInPlayer = (getFPPmode() & PLAYER_MODE) &&
+                            settings["SMPTEPlayerLTCInput"] == "1";
+        if (getFPPmode() == REMOTE_MODE || followLTCInPlayer) {
+            if (followLTCInPlayer && settings["SMPTEPlayerLTCSequences"].empty()) {
+                LogWarn(VB_PLUGIN, "SMPTE - Player LTC input is enabled, but no player sequences are selected\n");
+                followLTCInPlayer = false;
+                return;
+            }
             if (enableInput()) {
                 actAsMaster = settings["SMPTEResendMultisync"] == "1";
                 ensureInputEventFd();
@@ -815,6 +927,11 @@ public:
                 s = read(i, &ts, sizeof(ts));
             }
 
+            if (followLTCInPlayer) {
+                syncPlayerToLTC();
+                return false;
+            }
+
             std::string pl = "";
             std::string f = "smpte-pl-" + std::to_string(currentUserBits);
             if (FileExists(FPP_DIR_PLAYLIST(f + ".json"))) {
@@ -840,6 +957,66 @@ public:
         EPollManager::INSTANCE.addFileDescriptor(inputEventFileRead, cb);
     }
 
+    static std::string trim(const std::string &value) {
+        const size_t first = value.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            return "";
+        }
+        const size_t last = value.find_last_not_of(" \t\r\n");
+        return value.substr(first, last - first + 1);
+    }
+
+    bool isSelectedPlayerSequence(const std::string &filename) const {
+        if (filename.empty()) {
+            return false;
+        }
+        const std::string selected = settings.at("SMPTEPlayerLTCSequences");
+        size_t start = 0;
+        while (start <= selected.size()) {
+            size_t end = selected.find_first_of(",;\n", start);
+            if (end == std::string::npos) {
+                end = selected.size();
+            }
+            const std::string candidate = trim(selected.substr(start, end - start));
+            if (candidate == filename) {
+                return true;
+            }
+            // FPP normally reports a bare .fseq name, but accepting a full
+            // path here makes the setting tolerant of older FPP builds.
+            const size_t slash = filename.find_last_of("/\\");
+            if (slash != std::string::npos && candidate == filename.substr(slash + 1)) {
+                return true;
+            }
+            if (end == selected.size()) {
+                break;
+            }
+            start = end + 1;
+        }
+        return false;
+    }
+
+    void syncPlayerToLTC() {
+        if (!sequence || !sequence->IsSequenceRunning()) {
+            return;
+        }
+        const std::string filename = sequence->GetSeqFilenameCopy();
+        if (!isSelectedPlayerSequence(filename)) {
+            return;
+        }
+        const int stepMS = sequence->GetSeqStepTime();
+        if (stepMS <= 0) {
+            return;
+        }
+
+        // This is deliberately the sequence-level FPP sync path, rather than
+        // SyncPlaylistToMS().  Player-mode LTC is relative to the selected
+        // sequence that is already running; it must not reinterpret the LTC
+        // value as a whole-playlist position and jump into an unselected item.
+        const uint64_t ms = currentRawLTCMS;
+        const int frame = ms / stepMS;
+        MultiSync::INSTANCE.SyncSyncedSequence(filename, frame, ms / 1000.0f);
+    }
+
     static float safeStof(const std::string &s, float defVal, const char *name) {
         try {
             if (!s.empty()) {
@@ -862,6 +1039,8 @@ public:
         setIfNotFound("SMPTEInputPlaylist", "");
         setIfNotFound("SMPTEResendMultisync", "0");
         setIfNotFound("SMPTETimeCodeProcessing", "0");
+        setIfNotFound("SMPTEPlayerLTCInput", "0");
+        setIfNotFound("SMPTEPlayerLTCSequences", "", true);
     }
     void setIfNotFound(const std::string &s, const std::string &v, bool emptyAllowed = false) {
         if (settings.find(s) == settings.end()) {
@@ -887,13 +1066,21 @@ public:
 #endif
 
     bool        enabled = false;
+    bool        followLTCInPlayer = false;
     LTCDecoder *ltcDecoder = nullptr;
     ltc_off_t  decoderPos = 0;
     int        inputEventFileRead = -1;
     int        inputEventFileWrite = -1;
     std::atomic<uint64_t> currentPosMS = 0;
+    std::atomic<uint64_t> currentRawLTCMS = 0;
     std::atomic<uint32_t> currentUserBits = 0;
     std::atomic<int32_t>  currentIdx = 0;
+    std::atomic<uint64_t> lastLTCFrameAt = 0;
+    std::atomic<int> currentLtcHours = 0;
+    std::atomic<int> currentLtcMinutes = 0;
+    std::atomic<int> currentLtcSeconds = 0;
+    std::atomic<int> currentLtcFrame = 0;
+    std::atomic<bool> inputActive = false;
     bool       actAsMaster = false;
     
 

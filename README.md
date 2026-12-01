@@ -12,6 +12,8 @@ coming from something else.
   the selected sound device.
 - **Remote mode** — FPP listens for LTC on the selected audio capture device and syncs a local
   playlist to it.
+- **Player-mode LTC follow** — FPP remains in Player mode, but selected `.fseq` files follow
+  incoming LTC while all unselected sequences continue using FPP's normal player clock.
 
 ## Features
 
@@ -31,9 +33,20 @@ Makefile if the headers aren't already present.
 
 ## Configuration
 
-**Input/Output Setup → SMPTE** in the FPP web UI. Select the audio output device (player mode) or
-capture device (remote mode), the timecode format, and whether the hour field carries the playlist
-index.
+**Input/Output Setup → SMPTE** in the FPP web UI. Select the audio output device (normal player
+mode) or capture device (remote mode / player-mode LTC follow), the timecode format, and whether
+the hour field carries the playlist index.
+
+To keep FPP in Player mode while following an external LTC source, enable **Follow LTC in Player
+mode**, select **Input Sound Device**, and enter the exact `.fseq` filenames to lock in **Player
+sequences locked to LTC**. Separate multiple filenames with commas, semicolons, or new lines.
+Sequences not listed there are left on FPP's normal player clock. The selected sequence must already
+be running in the player's playlist; this option does not change FPP's global mode or automatically
+start a different playlist.
+
+The SMPTE plugin page also includes a live status panel showing whether valid LTC has been received,
+the decoded timecode, the active FPP playlist/sequence, and both the current item and playlist
+positions.
 
 ### MultiSync must be enabled
 

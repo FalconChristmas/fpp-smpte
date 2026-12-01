@@ -13,8 +13,18 @@ is the playlist index and the minutes/seconds/frame is the position in that song
 </p>
 <p>
 
-In remote mote, FPP can listen for Linear Time Codes on the selected audio capture device
+In remote mode, FPP can listen for Linear Time Codes on the selected audio capture device
 and sync a local playlist with those codes.  
+</p>
+<p>
+FPP can also remain in Player mode while following an external LTC source. Enable <b>Follow LTC
+in Player mode</b>, select the input device, and enter the exact <b>.fseq</b> filenames to lock in
+<b>Player sequences locked to LTC</b>. Separate multiple filenames with commas, semicolons, or new
+lines. Sequences not listed continue on FPP's normal player clock.
+</p>
+<p>
+The plugin setup page also shows live LTC reception, the decoded timecode, and the active FPP
+playlist/sequence positions.
 </p>
 <p>
 <b>MultiSync must be enabled</b> for timecode output.  FPP generates the timecode from its

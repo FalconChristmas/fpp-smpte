@@ -4,6 +4,8 @@
             "description": "SMPTE TimeCode Support",
             "settings": [
                 "SMPTETimeCodeEnabled",
+                "SMPTEPlayerLTCInput",
+                "SMPTEPlayerLTCSequences",
                 "SMPTEOutputPipeWireSource",
                 "SMPTEOutputDevice",
                 "SMPTEOutputOffsetMS",
@@ -27,6 +29,8 @@
             "children": {
                 "1": [
                     "SMPTETimeCodeType",
+                    "SMPTEPlayerLTCInput",
+                    "SMPTEPlayerLTCSequences",
                     "SMPTEOutputPipeWireSource",
                     "SMPTEOutputDevice",
                     "SMPTEOutputOffsetMS",
@@ -51,6 +55,38 @@
                 "25fps": 25,
                 "24fps": 24
             }
+        },
+        "SMPTEPlayerLTCInput": {
+            "name": "SMPTEPlayerLTCInput",
+            "description": "Follow LTC in Player mode",
+            "tip": "Keep FPP in Player mode, but use incoming LTC to synchronize the selected sequences. This uses the Input Sound Device instead of generating LTC output.",
+            "restart": 0,
+            "reboot": 0,
+            "type": "checkbox",
+            "default": 0,
+            "fppModes": [
+                "player"
+            ],
+            "children": {
+                "1": [
+                    "SMPTEPlayerLTCSequences",
+                    "SMPTEInputDevice",
+                    "SMPTETimeCodeType",
+                    "SMPTETimeCodeProcessing"
+                ]
+            }
+        },
+        "SMPTEPlayerLTCSequences": {
+            "name": "SMPTEPlayerLTCSequences",
+            "description": "Player sequences locked to LTC",
+            "tip": "Enter the exact .fseq filenames to follow, separated by commas, semicolons, or new lines. Any sequence not listed here continues on FPP's normal player clock.",
+            "restart": 0,
+            "reboot": 0,
+            "default": "",
+            "type": "text",
+            "fppModes": [
+                "player"
+            ]
         },
         "SMPTETimeCodeProcessing": {
             "name": "SMPTETimeCodeProcessing",
@@ -132,7 +168,8 @@
             "optionsURL": "api/settings/AudioInputList/options",
             "optionCanBeBlank": true,
             "fppModes": [
-                "remote"
+                "remote",
+                "player"
             ]
         },
         "SMPTEResendMultisync": {
