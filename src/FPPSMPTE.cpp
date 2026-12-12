@@ -331,12 +331,23 @@ public:
         }
         ltc_encoder_set_buffersize(ltcEncoder, SMPTE_SAMPLE_RATE, framerate);
         ltc_encoder_reinit(ltcEncoder, SMPTE_SAMPLE_RATE, framerate,
-                framerate==25?LTC_TV_625_50:LTC_TV_525_60, 0);
+                tvStandard(framerate), 0);
         ltc_encoder_set_filter(ltcEncoder, 0);
         //ltc_encoder_set_filter(ltcEncoder, 25.0);
         //ltc_encoder_set_volume(ltcEncoder, -18.0);
 
         encodeTimestamp(0);
+    }
+    // The one place the TV standard is chosen, so creating the encoder and
+    // re-initialising it for a new stream can't disagree: the re-init used
+    // to give 24 fps the 30 fps (NTSC) standard.
+    static LTC_TV_STANDARD tvStandard(int fps) {
+        if (fps == 25) {
+            return LTC_TV_625_50;
+        } else if (fps == 24) {
+            return LTC_TV_FILM_24;
+        }
+        return LTC_TV_525_60;
     }
     void stopAudio() {
         if (audioStream) {
@@ -516,15 +527,7 @@ public:
             }
             enabled = true;
 
-            LTC_TV_STANDARD tvCode;
-            if (framerate == 25) {
-                tvCode = LTC_TV_625_50;
-            } else if (framerate == 24) {
-                tvCode = LTC_TV_FILM_24;
-            } else {
-                tvCode = LTC_TV_525_60;
-            }
-            ltcEncoder = ltc_encoder_create(48000, framerate, tvCode, 0);
+            ltcEncoder = ltc_encoder_create(48000, framerate, tvStandard(framerate), 0);
             ltc_encoder_set_timecode(ltcEncoder, &outputTimeCode);
 
 #ifdef HAS_PIPEWIRE_SOURCE
@@ -610,7 +613,7 @@ public:
     }
     static void decodeInputAudio(FPPSMPTEPlugin *p, Uint8* audioData, int len) {
         ltc_decoder_write_u16(p->ltcDecoder, (uint16_t*)audioData, len / 2, p->decoderPos);
-        p->decoderPos += len;
+        p->decoderPos += len / 2; // a position in samples, not bytes
         LTCFrameExt frame;
         while (ltc_decoder_read(p->ltcDecoder, &frame)) {
             SMPTETimecode stime;
@@ -622,8 +625,17 @@ public:
             uint64_t oms = f;
             msTimeStamp += oms;
 
+            // lastMS is always the full timecode: the HOUR and MIN15 modes
+            // below reduce msTimeStamp, and storing that made every other
+            // frame look like a jump of an hour or more and be dropped.
+            const uint64_t rawMS = msTimeStamp;
+            const bool isStop = (oms == 0 && stime.hours == 0 && stime.mins == 0 && stime.secs == 0);
             uint64_t df = msTimeStamp > p->lastMS ? (msTimeStamp - p->lastMS) : (p->lastMS - msTimeStamp);
-            if (df > 0 && df < 5000 && p->inputEventFileWrite >= 0) {                
+            // 00:00:00:00 means stop. It is nearly always a jump of more than
+            // the 5 s glitch filter, so it has to be let through on its own,
+            // once, or the stop never arrives.
+            bool accept = (df > 0 && df < 5000) || (isStop && p->lastMS != 0);
+            if (accept && p->inputEventFileWrite >= 0) {
                 //printf("msTimeStamp: %d     frame: %d\n", (int)msTimeStamp, (int)stime.frame);
                 int32_t idx = 0;
                 if (p->timeCodePType == TimeCodeProcessingType::HOUR) {
@@ -639,16 +651,21 @@ public:
                 } else {
                     idx = -1;
                 }
-                if (oms == 0 && stime.hours == 0 && stime.mins == 0 && stime.secs == 0) {
+                if (isStop) {
                     idx = -99;
                 }
                 p->currentPosMS = msTimeStamp;
                 p->currentUserBits =  getUserBits(&frame.ltc);
                 p->currentIdx = idx;
                 //printf("Frame: h: %d     m: %d    s:   %d    f: %d       ts: %d\n", stime.hours, stime.mins, stime.secs, stime.frame, (int)msTimeStamp);
-                write(p->inputEventFileWrite, &msTimeStamp, sizeof(msTimeStamp));
+                // Only a wake-up: the handler reads currentPosMS/currentIdx.
+                // It must not be the timestamp itself, because writing 0 to an
+                // eventfd adds nothing and so never wakes the reader - which
+                // is exactly what the stop (and an hour boundary) wrote.
+                const uint64_t wake = 1;
+                write(p->inputEventFileWrite, &wake, sizeof(wake));
             }
-            p->lastMS = msTimeStamp;
+            p->lastMS = rawMS;
         }
     }
     bool enableInput() {
