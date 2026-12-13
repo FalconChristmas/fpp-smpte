@@ -42,7 +42,13 @@ mode**, select **Input Sound Device**, and enter the exact `.fseq` filenames to 
 sequences locked to LTC**. Separate multiple filenames with commas, semicolons, or new lines.
 Sequences not listed there are left on FPP's normal player clock. The selected sequence must already
 be running in the player's playlist; this option does not change FPP's global mode or automatically
-start a different playlist.
+start a different playlist. The timecode is the position in the sequence, after **Time Code
+Position Processing**: with the default, 00:00:00:00 is the start of the sequence; choose
+"Hour is index" if the source starts each song at a whole hour, such as 01:00:00:00. The stop
+timecode (00:00:00:00 after running) is ignored in Player mode, and the sequence carries on from
+where it is. A sequence played from a playlist follows LTC only on FPP 10.6 or later; earlier
+versions hold it on one frame. If the timecode jumps backward, the sequence holds its frame until
+the timecode catches up, as an FPP remote does.
 
 The SMPTE plugin page also includes a live status panel showing whether valid LTC has been received,
 the decoded timecode, the active FPP playlist/sequence, and both the current item and playlist

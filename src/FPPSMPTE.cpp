@@ -111,7 +111,7 @@ public:
         }
         status["fpp"] = fpp;
 
-        callback(makeStringResponse(status.toStyledString(), 200));
+        callback(makeStringResponse(SaveJsonToString(status), 200, "application/json"));
     }
 
     virtual void registerApis() override {
@@ -181,7 +181,6 @@ public:
             ltcEncoder = nullptr;
         }
         lastFrame = 0;
-        currentRawLTCMS = 0;
         currentLtcHours = 0;
         currentLtcMinutes = 0;
         currentLtcSeconds = 0;
@@ -707,7 +706,6 @@ public:
             f *= 1000;
             uint64_t oms = f;
             msTimeStamp += oms;
-            p->currentRawLTCMS = msTimeStamp;
 
             // Keep a receive-side status independent of the playlist sync
             // filter below.  A valid LTC frame is still useful to the UI even
@@ -1008,11 +1006,21 @@ public:
             return;
         }
 
+        // 00:00:00:00 is the sender's stop.  A remote stops its playlist on
+        // it; a player keeps its own playlist, so the sequence just carries
+        // on on the player clock rather than jumping back to frame 0.
+        if (currentIdx == -99) {
+            return;
+        }
+
         // This is deliberately the sequence-level FPP sync path, rather than
         // SyncPlaylistToMS().  Player-mode LTC is relative to the selected
         // sequence that is already running; it must not reinterpret the LTC
         // value as a whole-playlist position and jump into an unselected item.
-        const uint64_t ms = currentRawLTCMS;
+        // currentPosMS has had the Time Code Position Processing applied, so
+        // with "Hour is index" a source starting at 01:00:00:00 means the
+        // start of the sequence.
+        const uint64_t ms = currentPosMS;
         const int frame = ms / stepMS;
         MultiSync::INSTANCE.SyncSyncedSequence(filename, frame, ms / 1000.0f);
     }
@@ -1072,7 +1080,6 @@ public:
     int        inputEventFileRead = -1;
     int        inputEventFileWrite = -1;
     std::atomic<uint64_t> currentPosMS = 0;
-    std::atomic<uint64_t> currentRawLTCMS = 0;
     std::atomic<uint32_t> currentUserBits = 0;
     std::atomic<int32_t>  currentIdx = 0;
     std::atomic<uint64_t> lastLTCFrameAt = 0;
